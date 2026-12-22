@@ -1,5 +1,5 @@
 /*
-    UI Add-on Pack Enhanced v1.3.2 by AAD
+    UI Add-on Pack Enhanced v1.4.0 by AAD
     -------------------------------------
     https://github.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced
 
@@ -20,6 +20,7 @@ const path = require('path');
 // File imports
 const { logInfo, logWarn, logError } = require('../../server/console');
 const endpointsRouter = require('../../server/endpoints');
+const dataHandler = require('../../server/datahandler');
 
 // Configuration paths
 const rootDir = path.dirname(require.main.filename);
@@ -267,3 +268,63 @@ endpointsRouter.post('/ui-addon-pack-enhanced-config', checkStrictAdmin, (req, r
         });
     });
 });
+
+// RDS level bars, counted like TEF6686_ESP32's ShowErrors().
+// Sent as uiapeRdsLevel (0-4) on the core's /text updates.
+const RDS_LEVEL_TIMEOUT_MS = 1000;
+// 1 bar from 26 instead of the firmware's 30, where a steady 3 bad blocks per group settles
+const RDS_LEVEL_ONE_BAR_FROM = 26;
+let rdsErrorAverage = 0;
+let rdsLastGroupTime = 0;
+let rdsLegacyPiErrors = null;
+
+function rdsGroupErrorLevels(data) {
+    // Legacy format has no PI block, its error level comes from the preceding P line's '?' count
+    if (data.length === 14) {
+        const errors = parseInt(data.slice(12), 16);
+        if (Number.isNaN(errors)) return null;
+        const piErrors = rdsLegacyPiErrors === null ? 3 : rdsLegacyPiErrors;
+        return [piErrors, errors & 0x03, (errors >> 2) & 0x03, (errors >> 4) & 0x03];
+    }
+    if (data.length === 18) {
+        const errors = parseInt(data.slice(16), 16);
+        if (Number.isNaN(errors)) return null;
+        return [(errors >> 6) & 0x03, (errors >> 4) & 0x03, (errors >> 2) & 0x03, errors & 0x03];
+    }
+    return null;
+}
+
+function updateRdsLevel(receivedData) {
+    for (const line of receivedData.split('\n')) {
+        if (line.startsWith('T')) {
+            rdsLastGroupTime = 0;
+        } else if (line.startsWith('P')) {
+            rdsLegacyPiErrors = Math.min(3, Math.max(0, line.length - 5));
+        } else if (line.startsWith('R')) {
+            const levels = rdsGroupErrorLevels(line.slice(1));
+            rdsLegacyPiErrors = null;
+            if (!levels) continue;
+            const badBlocks = levels.filter(level => level > 1).length;
+            rdsErrorAverage = Math.floor((rdsErrorAverage * 9 + 5) / 10) + badBlocks;
+            rdsLastGroupTime = Date.now();
+        }
+    }
+
+    const hasRds = sharedConfig.ENABLE_PLUGIN !== false && rdsLastGroupTime > 0 && Date.now() - rdsLastGroupTime < RDS_LEVEL_TIMEOUT_MS;
+    const bars = Math.max(0, 4 - Math.floor(rdsErrorAverage / 10));
+    dataHandler.dataToSend.uiapeRdsLevel = hasRds ? (rdsErrorAverage >= RDS_LEVEL_ONE_BAR_FROM ? Math.min(1, bars) : bars) : undefined;
+}
+
+let rdsLevelErrorLogged = false;
+const originalHandleData = dataHandler.handleData;
+dataHandler.handleData = function (wss, receivedData, rdsWss) {
+    if (typeof receivedData === 'string') {
+        try {
+            updateRdsLevel(receivedData);
+        } catch (error) {
+            if (!rdsLevelErrorLogged) logWarn(`[${pluginName}] RDS level update failed: ${error.message}`);
+            rdsLevelErrorLogged = true;
+        }
+    }
+    return originalHandleData.call(this, wss, receivedData, rdsWss);
+};

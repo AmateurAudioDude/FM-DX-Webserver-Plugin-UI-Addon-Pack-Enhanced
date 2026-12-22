@@ -15,6 +15,16 @@ A collection of visual enhancements for FM-DX Webserver. Features may be added/r
 
 ###### Includes code and assistance from Highpoint2000 & MCelliotG.
 
+v1.4.0
+------
+* Added page layouts: Console, Minimal, Glass, Rack, Unified, Receiver, Receiver Frameless
+* Added RDS level bars icon `RDSLEVEL` and RDS level bars option for Metrics Monitor plugin
+* Added "RDSLEVEL" to `Multipath attach to`
+* Added `Webserver signal panel` option for Metrics Monitor
+* Added `Multipath right padding` setting
+* Changed `Gradient buttons` to Off / Auto / Always
+* Fixed Metrics Monitor plugin icons off-centre with RDS icon removed
+
 v1.3.2
 ------
 * Added "RDS Icon Scaling" setting

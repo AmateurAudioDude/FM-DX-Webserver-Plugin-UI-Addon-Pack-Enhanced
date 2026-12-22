@@ -1,5 +1,5 @@
 /*
-    UI Add-on Pack Enhanced v1.3.2 by AAD
+    UI Add-on Pack Enhanced v1.4.0 by AAD
     -------------------------------------
     https://github.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced
 */
@@ -9,8 +9,8 @@
 (async () => {
 
 // User configuration
-const SIGNAL_OFFSET = 0.00;
-const ABBREVIATE_PTY = false;
+const SIGNAL_OFFSET = 5.00;
+const ABBREVIATE_PTY = true;
 
 // Default for whether the config panel search box also matches setting descriptions, not just
 // titles. The checkbox beside the search box overrides it per user.
@@ -40,6 +40,19 @@ const UIAPE_CONFIG_KEY = "uiape_config";
 const UIAPE_USER_CONFIG_KEY = "uiape_user_config";
 const ENABLE_PLUGIN_DEFAULT = true;
 const UIAPE_EXPAND_CANVAS_ENABLED_KEY = "uiape_expand_canvas_feature_enabled";
+const UIAPE_LAYOUT_KEY = "uiape_layout";
+
+const UIAPE_PAGE_LAYOUTS = {
+  default: "Default",
+  console: "Console",
+  minimal: "Minimal",
+  glass: "Glass",
+  rack: "Rack",
+  unified: "Unified",
+  receiver: "Receiver",
+  "receiver-frameless": "Receiver Frameless"
+  // nowplaying: "Now Playing"
+};
 
 // Best-effort early paint for "Expand Canvas"
 try {
@@ -238,6 +251,7 @@ const UIAPE_LIVE_CSS_KEYS = new Set([
   "RDS_ICON_SCALE_AUTO_FIT_PADDING_MM",
   "LED_GLOW_EFFECT_ICONS_METRICS_MONITOR_PLUGIN",
   "REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN",
+  "RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN",
   "APPLY_STEREO_ICON_GLOW_WITH_MISSING_RDS",
   "STEREO_ICON_SCALE",
   "STEREO_ICON_WIDTH",
@@ -261,10 +275,20 @@ let uiapeNativeEccObserver = null;                  // watches the Webserver's n
 let uiapeReapplyMultipathIndicator = null;     // set inside the multipath indicator block, if it runs
 let uiapeMobileStatusBarConnectionFn = null;   // set inside the MOBILE_STATUS_BAR_CONNECTION block, so moveButtons() can call it
 let uiapeRenderAllControlsFn = null;           // set inside attachLauncher, so saveUiapConfig can refresh reset-button visibility right after saving
+let uiapePageLayoutApplyFn = null;
+let uiapeSyncCoreSignalFn = null;              // set inside the ENABLE_PLUGIN gate, like the others above
 
 const uiapeStyleAnchor = document.createElement('style');
 uiapeStyleAnchor.id = 'uiape-style-anchor';
 document.head.appendChild(uiapeStyleAnchor);
+// Metrics Monitor empties core's SIGNAL panel, so "Webserver signal panel" shows a copy taken here, before the config fetch below
+const uiapeCoreSignal = (() => {
+  const panel = document.getElementById("freq-container")?.nextElementSibling;
+  if (!panel || panel.id === "signalPanel" || !panel.querySelector("#data-signal")) return null;
+  const copy = panel.cloneNode(true);
+  copy.classList.add("uiape-core-signal");
+  return { panel, copy };
+})();
 let UIAPE_SAVED_BASELINE = null;              // snapshot of the last persisted config
 const UIAPE_RELOAD_DIRTY_KEYS = new Set();    // changed reload-required keys awaiting a reload
 
@@ -391,6 +415,7 @@ const UIAPE_DEFAULT_CONFIG = {
   MULTIPATH_INDICATOR: false,
   MULTIPATH_ATTACH_TO: "STEREO",
   MULTIPATH_LEFT_PADDING: -8,
+  MULTIPATH_RIGHT_PADDING: 0,
   MULTIPATH_DISPLAY_MODE: "BOTH",
   MULTIPATH_TEXT_SIZE: 105,
   MULTIPATH_INDICATOR_COLOR: "",
@@ -417,8 +442,11 @@ const UIAPE_DEFAULT_CONFIG = {
   REDUCE_SIDEBAR_BLUR: false,
   INCREASE_FREQUENCY_FONT_WEIGHT: false,
 
-  GRADIENT_BUTTONS: false,
+  GRADIENT_BUTTONS: "OFF",
   INCLUDE_SCANNER_BUTTONS: false,
+
+  LAYOUT_SELECTOR: false,
+  DEFAULT_LAYOUT: "default",
 
   LED_GLOW_EFFECT_ICONS: false,
   LED_GLOW_EFFECT_LARGE: false,
@@ -492,7 +520,9 @@ const UIAPE_DEFAULT_CONFIG = {
   LED_GLOW_EFFECT_ICONS_METRICS_MONITOR_PLUGIN: false,
 
   REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN: false,
+  RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN: false,
   APPLY_STEREO_ICON_GLOW_WITH_MISSING_RDS: false,
+  WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN: false,
 
   RDS_ICON_STYLE_PRESETS: {
     user: {
@@ -633,7 +663,11 @@ const UIAPE_DEFAULT_CONFIG = {
     "RDS_ICON_STYLE_REMOVE_RDS_ICON",
     "BANDWIDTH_UPDATE_INTERVAL",
     "LED_GLOW_EFFECT_ICONS_METRICS_MONITOR_PLUGIN",
-    "REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN"
+    "REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN",
+    "RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN",
+    "WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN",
+    "LAYOUT_SELECTOR",
+    "DEFAULT_LAYOUT"
   ],
   // Tracks which admin-only defaults have already been decided, so a future default change won't override an explicit opt-out
   ADMIN_ONLY_KEYS_SEEN: []
@@ -689,6 +723,11 @@ function uiapeNormalizeConfig(config) {
   // Was a checkbox before the A/B option
   if (typeof merged.RDS_FLAG_INDICATOR === "boolean") {
     merged.RDS_FLAG_INDICATOR = merged.RDS_FLAG_INDICATOR ? "BULLETS" : "NONE";
+  }
+
+  // Previously a checkbox before override option
+  if (typeof merged.GRADIENT_BUTTONS === "boolean") {
+    merged.GRADIENT_BUTTONS = merged.GRADIENT_BUTTONS ? "ON" : "OFF";
   }
 
   return merged;
@@ -1023,6 +1062,15 @@ function uiapeAfterConfigChange(key) {
     checkPiForQuestionMark();
     return;
   }
+  if (key === "LAYOUT_SELECTOR" || key === "DEFAULT_LAYOUT") {
+    uiapePageLayoutApplyFn?.(key === "DEFAULT_LAYOUT");
+    return;
+  }
+  if (key === "WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN") {
+    uiapeRefreshLiveCss();
+    uiapeSyncCoreSignalFn?.();
+    return;
+  }
   if (key === "VOLUME_PERCENTAGE_TOAST") {
     if (getUiapPanelConfig().VOLUME_PERCENTAGE_TOAST) {
       uiapeSetupVolumeToast();
@@ -1092,6 +1140,7 @@ function uiapeAfterConfigChange(key) {
     key === "MULTIPATH_INDICATOR" ||
     key === "MULTIPATH_ATTACH_TO" ||
     key === "MULTIPATH_LEFT_PADDING" ||
+    key === "MULTIPATH_RIGHT_PADDING" ||
     key === "MULTIPATH_DISPLAY_MODE" ||
     key === "MULTIPATH_INDICATOR_COLOR" ||
     key === "MULTIPATH_INDICATOR_COLOR_OFF"
@@ -1290,27 +1339,32 @@ function uiapeBuildLiveCss(cfg) {
   `;
   }
 
-  // Gradient buttons
-  if (cfg.GRADIENT_BUTTONS) {
+  // Gradient buttons, the class turns off the layouts' own button styling
+  const gradientOverride = cfg.GRADIENT_BUTTONS === "OVERRIDE";
+  document.documentElement.classList.toggle("uiape-gradient-override", gradientOverride);
+  // Auto skips layouts with their own button style entirely
+  const gradientRoot = gradientOverride ? "" : `:where(html:not(${["minimal", "glass", "rack", "receiver", "nowplaying"].map(name => `.uiape-layout-${name}`).join(", ")})) `;
+  const gradientSel = selectors => selectors.split(",").map(s => gradientRoot + s.trim()).join(",\n    ");
+  if (cfg.GRADIENT_BUTTONS === "ON" || gradientOverride) {
     if (cfg.INCLUDE_SCANNER_BUTTONS) {
       css += `
-      #scanner-controls .dropdown:nth-of-type(1) input {
+      ${gradientSel("#scanner-controls .dropdown:nth-of-type(1) input")} {
         border-radius: 14px 0 0 14px;
       }
-      #scanner-controls .dropdown:nth-of-type(2) input {
+      ${gradientSel("#scanner-controls .dropdown:nth-of-type(2) input")} {
         border-radius: 0;
       }
-      #scanner-controls .dropdown:nth-of-type(3) input {
+      ${gradientSel("#scanner-controls .dropdown:nth-of-type(3) input")} {
         border-radius: 0 14px 14px 0;
       }
 
-      #scanner-controls .dropdown input {
+      ${gradientSel("#scanner-controls .dropdown input")} {
         background-image: linear-gradient(var(--color-5), var(--color-3));
         box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
         transition: all 0.3s ease;
       }
 
-      #scanner-controls .dropdown input:hover {
+      ${gradientSel("#scanner-controls .dropdown input:hover")} {
         background-image: linear-gradient(var(--color-3), var(--color-5));
         box-shadow: 0 10px 15px rgba(0, 0, 0, 0.2);
         transform: translateY(0.1px);
@@ -1319,20 +1373,20 @@ function uiapeBuildLiveCss(cfg) {
     }
 
     css += `
-    .playbutton, .data-eq, #data-ant input, #data-bw input, .data-ims,
+    ${gradientSel(`.playbutton, .data-eq, #data-ant input, #data-bw input, .data-ims,
     #freq-down, #search-down, #scanner-down,
     #freq-up, #search-up, #scanner-up,
-    #button-presets-bank-dropdown input {
+    #button-presets-bank-dropdown input`)} {
       background-image: linear-gradient(var(--color-5), var(--color-3));
       box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
       transition: all 0.3s ease;
     }
 
     /* Gradient (background-image) needs a gray fade overlay */
-    .playbutton {
+    ${gradientSel(".playbutton")} {
       position: relative;
     }
-    .playbutton::after {
+    ${gradientSel(".playbutton::after")} {
       content: '';
       position: absolute;
       inset: 0;
@@ -1342,33 +1396,33 @@ function uiapeBuildLiveCss(cfg) {
       transition: opacity 0.3s ease;
       pointer-events: none;
     }
-    .playbutton.bg-gray::after {
+    ${gradientSel(".playbutton.bg-gray::after")} {
       opacity: 1;
     }
-    .playbutton i {
+    ${gradientSel(".playbutton i")} {
       position: relative;
       z-index: 1;
     }
 
-    .playbutton:hover, .data-eq:hover, #data-ant input:hover, #data-bw input:hover, .data-ims:hover,
+    ${gradientSel(`.playbutton:hover, .data-eq:hover, #data-ant input:hover, #data-bw input:hover, .data-ims:hover,
     #freq-down:hover, #search-down:hover, #scanner-down:hover,
     #freq-up:hover, #search-up:hover, #scanner-up:hover,
-    #Scan-on-off:hover, #button-presets-bank-dropdown input:hover {
+    #Scan-on-off:hover, #button-presets-bank-dropdown input:hover`)} {
       background-image: linear-gradient(var(--color-3), var(--color-5));
       box-shadow: 0 10px 15px rgba(0, 0, 0, 0.2);
       transform: translateY(0.1px);
     }
 
-    html body div.wrapper-outer.main-content div#wrapper div.flex-container div.panel-100.no-bg div.flex-container div.panel-33.hide-phone.no-bg div.flex-container span.panel-100-real.m-0,
-    #Scan-on-off {
+    ${gradientSel(`body div.wrapper-outer.main-content div#wrapper div.flex-container div.panel-100.no-bg div.flex-container div.panel-33.hide-phone.no-bg div.flex-container span.panel-100-real.m-0,
+    #Scan-on-off`)} {
       filter: brightness(117.5%);
       position: relative;
       z-index: 0;
       border-radius: 14px;
     }
 
-    html body div.wrapper-outer.main-content div#wrapper div.flex-container div.panel-100.no-bg div.flex-container div.panel-33.hide-phone.no-bg div.flex-container span.panel-100-real.m-0::before,
-    #Scan-on-off::before {
+    ${gradientSel(`body div.wrapper-outer.main-content div#wrapper div.flex-container div.panel-100.no-bg div.flex-container div.panel-33.hide-phone.no-bg div.flex-container span.panel-100-real.m-0::before,
+    #Scan-on-off::before`)} {
       content: '';
       position: absolute;
       top: 0;
@@ -1510,6 +1564,29 @@ function uiapeBuildLiveCss(cfg) {
     css += `@media only screen and (max-width: 768px) { .dashboard-panel-plugin-list .scrollable-container { display: flex; gap: 0; } }\n`;
   }
 
+  if (cfg.WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN) {
+    css += `
+  /* Webserver signal panel: Metrics Monitor's stays laid out but hidden, as its canvases measure it only when created */
+  .flex-container:has(> .uiape-core-signal) {
+    position: relative;
+  }
+
+  .flex-container > .uiape-core-signal + #signalPanel {
+    position: absolute !important;
+    top: 0;
+    right: 0;
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Metrics Monitor only hides the flags panel */
+  .flex-container:has(~ .flex-container > .uiape-core-signal) > #flags-container-desktop {
+    visibility: visible !important;
+  }
+  `;
+  }
+
   // Mobile-portrait skip mirrors a JS check used elsewhere, keep them matching
   if (
     cfg.PANEL_STYLE_EFFECT &&
@@ -1616,6 +1693,21 @@ function uiapeBuildLiveCss(cfg) {
 `;
   }
 
+  // Matches Metrics Monitor's 14px icons, 10px in its compact meters mode
+  if (!uiapeIsVisualEqActive(cfg) && window.innerWidth > 360 && cfg.METRICS_MONITOR_PLUGIN_IS_INSTALLED && cfg.RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN) {
+    css += `
+#signal-icons #uiape-rds-level {
+  height: 14px;
+  transform: scale(${uiapeCssScaleValue(cfg.RDS_INDICATOR_ICON_SCALE, 1)});
+  transform-origin: center;
+}
+
+#signalPanel.compact-meters #signal-icons #uiape-rds-level {
+  height: 10px;
+}
+`;
+  }
+
   // Live overrides for RDS icon settings, only apply if the master feature was already on at page load
   if (
     !uiapeIsVisualEqActive(cfg) &&
@@ -1637,11 +1729,11 @@ ${cfg.RDS_ICON_STYLE_REMOVE_RDS_ICON === true ? `
 .multipath-container {
   margin-left: ${cfg.MULTIPATH_LEFT_PADDING}px !important;
 }
-
+${cfg.METRICS_MONITOR_PLUGIN_IS_INSTALLED ? "" : `
 #eccWrapper {
   margin-left: 24px !important;
 }
-` : ""}
+`}` : ""}
 
 ${cfg.METRICS_MONITOR_PLUGIN_IS_INSTALLED === false ? `
 @media (max-width: 768px) {
@@ -1767,6 +1859,12 @@ ${cfg.RDS_ICON_STYLE ? `
 #rdsIcon {
   height: ${cfg.RDS_INDICATOR_ICON_TYPE === 1 ? 14 : 18}px !important;
   width: auto !important;
+  transform: scale(${rdsIndicatorCssScale});
+  transform-origin: center;
+}
+
+#uiape-rds-level {
+  height: ${cfg.RDS_INDICATOR_ICON_TYPE === 1 ? 14 : 18}px;
   transform: scale(${rdsIndicatorCssScale});
   transform-origin: center;
 }
@@ -2183,6 +2281,9 @@ const INCREASE_FREQUENCY_FONT_WEIGHT = UIAPE_CONFIG.INCREASE_FREQUENCY_FONT_WEIG
 // Adds a gradient effect to the buttons
 const GRADIENT_BUTTONS = UIAPE_CONFIG.GRADIENT_BUTTONS;
 const INCLUDE_SCANNER_BUTTONS = UIAPE_CONFIG.INCLUDE_SCANNER_BUTTONS;
+// Alternative page layouts.
+const LAYOUT_SELECTOR = UIAPE_CONFIG.LAYOUT_SELECTOR;
+const DEFAULT_LAYOUT = UIAPE_CONFIG.DEFAULT_LAYOUT;
 // Adds a glowing effect.
 const LED_GLOW_EFFECT_ICONS = UIAPE_CONFIG.LED_GLOW_EFFECT_ICONS; // Enables glow effect for RDS icons, such as the Stereo/Mono icon.
 const LED_GLOW_EFFECT_LARGE = UIAPE_CONFIG.LED_GLOW_EFFECT_LARGE; // Enables glow effect for large text/digits, which might annoy users.
@@ -2777,6 +2878,8 @@ const LED_GLOW_EFFECT_ICONS_METRICS_MONITOR_PLUGIN = UIAPE_CONFIG.LED_GLOW_EFFEC
 // Replaces Metrics Monitor plugin MPX indicator icon with stereo icon.
 const REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN = UIAPE_CONFIG.REPLACE_MPX_LOGO_WITH_STEREO_LOGO_METRICS_MONITOR_PLUGIN;
 const APPLY_STEREO_ICON_GLOW_WITH_MISSING_RDS = UIAPE_CONFIG.APPLY_STEREO_ICON_GLOW_WITH_MISSING_RDS;
+// Shows the webserver's own SIGNAL and RDS flags panels instead of Metrics Monitor plugin's panel.
+const WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN = UIAPE_CONFIG.WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN;
 // RDS icon order configuration.
 
 //
@@ -3665,7 +3768,8 @@ function createUiapConfigLauncher() {
             document.querySelector("#signalPanel #signal-icons")?.closest("#signalPanel"),
             document.getElementById("flags-container-desktop"),
             document.querySelector(".wrapper-outer #wrapper #flags-container-desktop")
-        ].filter(Boolean);
+        // Metrics Monitor's panel is hidden while the Webserver signal panel option shows core's
+        ].filter(el => el && !el.matches(".uiape-core-signal + #signalPanel"));
 
         for (const el of candidates) {
             const rect = el.getBoundingClientRect();
@@ -3856,6 +3960,7 @@ function createUiapConfigLauncher() {
             UIAPE_CONFIG = JSON.parse(JSON.stringify(UIAPE_SAVED_BASELINE));
             UIAPE_RELOAD_DIRTY_KEYS.clear();
             uiapeRefreshLiveCss();
+            uiapePageLayoutApplyFn?.();
             uiapeUpdateReloadNotice();
             uiapeRenderAllControls();
             markUiapConfigClean();
@@ -3970,7 +4075,7 @@ function createUiapConfigLauncher() {
         ];
 
         const UIAPE_RDS_PRESET_FIELDS = [
-          ["FIRST_ROW", "text", "First row", "Comma-separated icons. Example: PTY, MS"],
+          ["FIRST_ROW", "text", "First row", "Comma-separated icons: PTY, MS, BW, ECC, STEREO, TP, TA, RDS, RDSLEVEL. Example: PTY, MS"],
           ["SECOND_ROW", "text", "Second row", "Comma-separated icons. Example: TP, TA, ECC, STEREO, MS"],
           ["FIRST_ROW_GAP", "number", "First row gap", "Horizontal gap for first row."],
           ["SECOND_ROW_GAP", "number", "Second row gap", "Horizontal gap for second row."],
@@ -4039,12 +4144,17 @@ function createUiapConfigLauncher() {
             ["ADD_PADDING_TO_PANELS", "checkbox", "Add panel padding", "Adds padding to RT/PTY/PS panels."],
             ["PANEL_STYLE_EFFECT", "select", "Panel style effect", "Panel edge style preset.", [["0","Disabled"],["1","Style 1"],["2","Style 2"],["3","Style 3"]]],
             ["PANEL_STYLE_EFFECT_SIGNAL_PANEL", "checkbox", "Signal panel style", "Applies panel style effect to signal panel."],
+            ["WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN", "checkbox", "Webserver signal panel", "Metrics Monitor compatibility option. Shows the webserver's own SIGNAL and RDS flags panels instead of Metrics Monitor's panel, which keeps running hidden."],
             ["REDUCE_HALF_OPACITY", "checkbox", "Reduce half opacity", "Makes inactive elements dimmer."],
             ["INCREASE_TOP_RIGHT_ICON_SIZE", "checkbox", "Larger top-right icons", "Slightly increases top-right icon size."],
             ["INCREASE_FREQUENCY_FONT_WEIGHT", "checkbox", "Bolder frequency", "Increases frequency font weight."],
             ["GLOW_EFFECT_ON_FREQUENCY_INPUT", "checkbox", "Frequency input glow", "Glow around frequency input while focused."],
-            ["GRADIENT_BUTTONS", "checkbox", "Gradient buttons", "Adds gradient styling to buttons."],
+            ["GRADIENT_BUTTONS", "select", "Gradient buttons", "Adds gradient styling to buttons. Layouts with their own button style keep it unless set to override.", [["OFF","Off"],["ON","Auto"],["OVERRIDE","Always"]]],
             ["INCLUDE_SCANNER_BUTTONS", "checkbox", "Gradient includes scanner buttons", "Extends gradient styling to scanner controls."],
+
+            [null, "heading", "Page Layout Settings"],
+            ["LAYOUT_SELECTOR", "checkbox", "Layout selector", "Adds a Layout dropdown under Theme in the Settings menu, so each visitor can choose their own page layout."],
+            ["DEFAULT_LAYOUT", "select", "Default layout", "Page layout used until a visitor picks one with the Layout selector, or for everyone if the selector is off.", Object.entries(UIAPE_PAGE_LAYOUTS)],
 
             [null, "heading", "Text Glow Settings"],
             ["LED_GLOW_EFFECT_LARGE", "checkbox", "Glow large text", "Glow effect for large text/digits."],
@@ -4095,6 +4205,7 @@ function createUiapConfigLauncher() {
             ["RDS_INDICATOR_ICON_COLOR", "color", "RDS icon color", "default, auto, or custom #RRGGBB."],
             ["RDS_INDICATOR_ICON_COLOR_OFF", "color", "RDS off color", "default, auto, or custom #RRGGBB."],
             ["RDS_ICON_STYLE_REMOVE_RDS_ICON", "checkbox", "Remove RDS icon", "Useful with multipath/Metrics Monitor setups."],
+            ["RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN", "checkbox", "RDS level bars (Metrics Monitor)", "Adds the RDS level bars after Metrics Monitor's RDS icon."],
 
             [null, "heading", "TP / TA Settings"],
             ["TP_INDICATOR_ICON_COLOR", "color", "TP color", "default, auto, or custom #RRGGBB."],
@@ -4127,8 +4238,9 @@ function createUiapConfigLauncher() {
 
             [null, "heading", "Multipath Settings"],
             ["MULTIPATH_INDICATOR", "checkbox", "Multipath indicator", "Adds multipath icon/text."],
-            ["MULTIPATH_ATTACH_TO", "select", "Multipath attach to", "Target icon for multipath indicator.", [["STEREO","STEREO"],["PTY","PTY"],["MS","MS"],["ECC","ECC"],["TP","TP"],["TA","TA"],["RDS","RDS"],["BW","BW"]]],
+            ["MULTIPATH_ATTACH_TO", "select", "Multipath attach to", "Target icon for multipath indicator.", [["STEREO","STEREO"],["PTY","PTY"],["MS","MS"],["ECC","ECC"],["TP","TP"],["TA","TA"],["RDS","RDS"],["RDSLEVEL","RDSLEVEL"],["BW","BW"]]],
             ["MULTIPATH_LEFT_PADDING", "number", "Multipath left padding", "Spacing when not attached to Stereo/Mono."],
+            ["MULTIPATH_RIGHT_PADDING", "number", "Multipath right padding", "Spacing before the next icon. Negative moves it closer."],
             ["MULTIPATH_DISPLAY_MODE", "select", "Multipath display mode", "Icon, text, or both.", [["ICON","ICON"],["TEXT","TEXT"],["BOTH","BOTH"]]],
             ["MULTIPATH_TEXT_SIZE", "number", "Multipath text size", "Size in percentage. Font size for the RF/MP text."],
             ["MULTIPATH_INDICATOR_COLOR", "color", "Multipath color", "default, auto, or custom #RRGGBB."],
@@ -6485,6 +6597,7 @@ function addRandomIcon(result) {
         'TP': '#tpIcon',
         'TA': '#taIcon',
         'RDS': '#rdsIcon',
+        'RDSLEVEL': '#uiape-rds-level',
         'BW': '#bwLabel'
     };
 
@@ -6512,6 +6625,9 @@ function addRandomIcon(result) {
           : 0;
         iconSpan.style.marginLeft = `${!uiapeIsVisualEqActive(cfg) && (cfg.RDS_ICON_STYLE || isRdsStyleMode) ? cfg.MULTIPATH_LEFT_PADDING : 8 - nativeRowGap}px`;
         iconSpan.style.marginTop = `${!uiapeIsVisualEqActive(cfg) && (cfg.RDS_ICON_STYLE || isRdsStyleMode) ? 0 : 2}px`;
+        if (!uiapeIsVisualEqActive(cfg) && (cfg.RDS_ICON_STYLE || isRdsStyleMode) && Number(cfg.MULTIPATH_RIGHT_PADDING)) {
+          iconSpan.style.marginRight = `${Number(cfg.MULTIPATH_RIGHT_PADDING)}px`;
+        }
     //}
     iconSpan.style.verticalAlign = 'middle';
     iconSpan.style.fontSize = '16px';
@@ -7011,6 +7127,1252 @@ uiapeOnDomReady(() => {
 
 // +++++++++++++++ STEP 4b (fallback) +++++++++++++++ //
 // If a new feature doesn't resemble anything above, add its own section here in the same shape
+
+// #################### PAGE LAYOUTS #################### //
+
+const UIAPE_PAGE_LAYOUT_BASE = {
+  "receiver-frameless": "receiver"
+};
+
+let uiapePageLayoutCurrent = "default";
+let uiapePageLayoutStyled = false;
+let uiapePageLayoutModalCloser = null;
+
+function uiapeIsPageLayout(name) {
+  return typeof name === "string" && Object.prototype.hasOwnProperty.call(UIAPE_PAGE_LAYOUTS, name);
+}
+
+function uiapeBuildPageLayoutCss() {
+const DESKTOP = "@media only screen and (min-width: 769px)";
+const HEADER = "body .wrapper-outer.dashboard-panel > .panel-100-real.m-0.flex-container";
+const U = "html.uiape-layout-unified";
+const R = "html.uiape-layout-receiver";
+const RF = "html.uiape-layout-receiver-frameless";
+const N = "html.uiape-layout-nowplaying";
+const ANY = 'html[class*="uiape-layout-"]';
+const MMP = ".uiape-l-row-values > #signalPanel";
+// Not when the "Webserver signal panel" option has put core's panel back (.uiape-core-signal) and hidden Metrics Monitor's
+const MM = ".uiape-l-left:has(> .uiape-l-row-values > #signalPanel):not(:has(> .uiape-l-row-values > .uiape-core-signal))";
+const MMROW = ".uiape-l-row-values:has(> #signalPanel):not(:has(> .uiape-core-signal))";
+const DXNOTE = '#last-log-note[style*="bottom: calc(50%"]';
+const STATION = '.uiape-l-row-rt > #rt-container + [class^="panel-"]';
+// Off when "Gradient buttons" is set to override layouts
+const BTN = ":not(:where(.uiape-gradient-override))";
+
+return `
+/* ==================== CONSOLE ==================== */
+
+html.uiape-layout-console body {
+  font-family: Bahnschrift, "DIN Alternate", "Titillium Web", sans-serif;
+}
+
+html.uiape-layout-console #data-frequency,
+html.uiape-layout-console #data-pi,
+html.uiape-layout-console #data-signal,
+html.uiape-layout-console #data-signal-decimal,
+html.uiape-layout-console #data-ps {
+  font-family: "Roboto Mono", Consolas, monospace;
+  color: color-mix(in srgb, var(--color-main-bright) 55%, var(--color-text));
+  text-shadow: 0 0 14px color-mix(in srgb, var(--color-main-bright) 45%, transparent);
+}
+
+/* Matches Titillium Web's line box, which the core peak signal overlap is tuned for */
+html.uiape-layout-console #wrapper .uiape-l-row-values .text-big:not(:where(#signalPanel *)) {
+  line-height: 1.52;
+}
+
+html.uiape-layout-console #flags-container-desktop,
+html.uiape-layout-console #flags-container-phone,
+html.uiape-layout-console #signalPanel,
+html.uiape-layout-console #sdr-graph-button-container button {
+  font-family: "Titillium Web", sans-serif;
+}
+
+html.uiape-layout-console .modal-panel-content .text-smaller {
+  font-size: 10px;
+}
+
+${DESKTOP} {
+  html.uiape-layout-console #wrapper [class^="panel-"]:not(.no-bg),
+  html.uiape-layout-console ${HEADER},
+  html.uiape-layout-console .canvas-container {
+    border-radius: 4px;
+    background-color: color-mix(in srgb, var(--color-main) 85%, black);
+    border: 1px solid var(--color-2);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 2px 10px rgba(0, 0, 0, 0.4);
+    backdrop-filter: none;
+  }
+
+  /* Header outlines are drawn inset: core sizes the page around a fixed header height */
+  html.uiape-layout-console ${HEADER} {
+    border-width: 0;
+    box-shadow: inset 0 0 0 1px var(--color-2), inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 2px 10px rgba(0, 0, 0, 0.4);
+  }
+
+  html.uiape-layout-console #wrapper [class^="panel-"].hover-brighten:hover {
+    background-color: var(--color-1);
+  }
+
+  html.uiape-layout-console #wrapper [class^="panel-"] {
+    margin-top: 12px;
+  }
+
+  html.uiape-layout-console #dashboard-panel-description {
+    border-radius: 0 0 4px 4px;
+  }
+
+  html.uiape-layout-console #tuner-name {
+    font-size: 20px;
+    font-weight: 400;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  html.uiape-layout-console #wrapper [class^="panel-"] > h2:not(.show-phone),
+  html.uiape-layout-console #wrapper .panel-10 h2 {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--color-3);
+    text-align: left;
+    padding: 0 12px;
+    margin-top: 8px;
+  }
+
+  html.uiape-layout-console #data-frequency {
+    font-weight: 500;
+    letter-spacing: -0.02em;
+  }
+
+  html.uiape-layout-console #ps-container {
+    background-image: repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.035) 0 1px, transparent 1px 3px);
+  }
+
+  html.uiape-layout-console #wrapper ${STATION} {
+    align-content: center;
+  }
+
+  html.uiape-layout-console .playbutton,
+  html.uiape-layout-console #tune-buttons button,
+  html.uiape-layout-console .filter-controls button,
+  html.uiape-layout-console #wrapper .log-fmlist,
+  html.uiape-layout-console #wrapper .dropdown,
+  html.uiape-layout-console #wrapper .dropdown input,
+  html.uiape-layout-console #wrapper input[type="range"],
+  html.uiape-layout-console .dashboard-panel .settings,
+  html.uiape-layout-console .dashboard-panel .chatbutton {
+    border-radius: 4px;
+  }
+
+  html.uiape-layout-console #wrapper .dropdown.opened > input {
+    border-radius: 4px 4px 0 0;
+  }
+
+  html.uiape-layout-console #wrapper .dropdown.opened.dropdown-up > input {
+    border-radius: 0 0 4px 4px;
+  }
+
+  html.uiape-layout-console #wrapper input[type="range"]::-webkit-slider-thumb {
+    border-radius: 4px;
+  }
+
+  html.uiape-layout-console #wrapper input[type="range"]::-moz-range-thumb {
+    border-radius: 4px;
+  }
+
+  html.uiape-layout-console #freq-down,
+  html.uiape-layout-console .filter-controls .data-eq {
+    border-radius: 4px 0 0 4px !important;
+  }
+
+  html.uiape-layout-console #freq-up,
+  html.uiape-layout-console .filter-controls .data-ims {
+    border-radius: 0 4px 4px 0 !important;
+  }
+}
+
+/* ==================== MINIMAL ==================== */
+
+html.uiape-layout-minimal body {
+  font-family: "Titillium Web", "Segoe UI", sans-serif;
+}
+
+${DESKTOP} {
+  html.uiape-layout-minimal #wrapper [class^="panel-"]:not(.no-bg),
+  html.uiape-layout-minimal ${HEADER},
+  html.uiape-layout-minimal .canvas-container {
+    background: color-mix(in srgb, var(--color-main) 60%, transparent);
+    backdrop-filter: none;
+    box-shadow: none;
+    border-radius: 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--color-main-bright) 30%, transparent);
+  }
+
+  html.uiape-layout-minimal ${HEADER} {
+    border-bottom: 0;
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--color-main-bright) 30%, transparent);
+  }
+
+  html.uiape-layout-minimal #wrapper [class^="panel-"].hover-brighten:hover {
+    background-color: color-mix(in srgb, var(--color-main-bright) 6%, transparent);
+  }
+
+  html.uiape-layout-minimal #dashboard-panel-description {
+    border-radius: 0;
+  }
+
+  html.uiape-layout-minimal #tuner-name {
+    font-weight: 200;
+    letter-spacing: 0.02em;
+  }
+
+  html.uiape-layout-minimal #wrapper [class^="panel-"] > h2:not(.show-phone),
+  html.uiape-layout-minimal #wrapper .panel-10 h2 {
+    font-size: 12px;
+    font-weight: 400;
+    letter-spacing: 0.32em;
+    text-transform: uppercase;
+    color: var(--color-4);
+  }
+
+  html.uiape-layout-minimal #data-frequency,
+  html.uiape-layout-minimal #data-pi,
+  html.uiape-layout-minimal #data-signal {
+    font-weight: 200;
+  }
+
+  html.uiape-layout-minimal #data-ps {
+    font-weight: 300;
+    letter-spacing: 0.18em;
+  }
+
+  html.uiape-layout-minimal${BTN} .playbutton,
+  html.uiape-layout-minimal${BTN} #tune-buttons button,
+  html.uiape-layout-minimal${BTN} .filter-controls button,
+  html.uiape-layout-minimal${BTN} #wrapper .log-fmlist,
+  html.uiape-layout-minimal${BTN} #wrapper .dropdown > input {
+    background-color: transparent;
+    background-image: none;
+    color: var(--color-4);
+    box-shadow: inset 0 0 0 1px var(--color-3);
+  }
+
+  html.uiape-layout-minimal${BTN} #wrapper .dropdown {
+    background-color: transparent;
+  }
+
+  html.uiape-layout-minimal #wrapper [class^="panel-"]:has(> #volumeSlider) {
+    border-bottom: 0;
+    border-radius: 15px;
+  }
+
+  html.uiape-layout-minimal${BTN} #wrapper .dropdown input::placeholder {
+    color: var(--color-4);
+  }
+
+  html.uiape-layout-minimal${BTN} #wrapper .dropdown::before {
+    border-color: var(--color-4);
+    border-top-color: transparent;
+    border-right-color: transparent;
+  }
+
+  html.uiape-layout-minimal${BTN} .playbutton:hover,
+  html.uiape-layout-minimal${BTN} #tune-buttons button:hover,
+  html.uiape-layout-minimal${BTN} .filter-controls button:hover,
+  html.uiape-layout-minimal${BTN} #wrapper .log-fmlist:hover,
+  html.uiape-layout-minimal${BTN} #wrapper .dropdown > input:hover {
+    background-color: color-mix(in srgb, var(--color-main-bright) 14%, transparent);
+    color: var(--color-main-bright);
+  }
+
+  html.uiape-layout-minimal .playbutton {
+    border-radius: 45px;
+  }
+
+  html.uiape-layout-minimal #tune-buttons input[type="text"] {
+    background-color: transparent;
+    backdrop-filter: none;
+    border-top: 1px solid var(--color-3);
+    border-bottom: 1px solid var(--color-3);
+  }
+
+  html.uiape-layout-minimal #wrapper input[type="range"]::-webkit-slider-thumb {
+    box-shadow: -420px 0 0 400px color-mix(in srgb, var(--color-main-bright) 30%, transparent);
+  }
+
+  html.uiape-layout-minimal #wrapper input[type="range"]::-moz-range-thumb {
+    box-shadow: -420px 0 0 400px color-mix(in srgb, var(--color-main-bright) 30%, transparent);
+  }
+}
+
+/* ==================== GLASS ==================== */
+
+html.uiape-layout-glass body {
+  font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Titillium Web", sans-serif;
+}
+
+html.uiape-layout-glass #wrapper .uiape-l-row-values .text-big:not(:where(#signalPanel *)) {
+  line-height: 1.52;
+}
+
+html.uiape-layout-glass .modal-panel-content .text-smaller {
+  font-size: 10px;
+}
+
+${DESKTOP} {
+  html.uiape-layout-glass .wrapper-outer {
+    background-image:
+      radial-gradient(45% 40% at 10% 30%, color-mix(in srgb, var(--color-main-bright) 20%, transparent), transparent 70%),
+      radial-gradient(40% 45% at 90% 85%, color-mix(in srgb, var(--color-main-bright) 14%, transparent), transparent 70%);
+    background-attachment: fixed;
+  }
+
+  html.uiape-layout-glass #wrapper [class^="panel-"]:not(.no-bg),
+  html.uiape-layout-glass ${HEADER} {
+    border-radius: 20px;
+    background-color: transparent;
+    background-image: linear-gradient(145deg,
+      color-mix(in srgb, var(--color-main-bright) 14%, transparent),
+      color-mix(in srgb, var(--color-main) 40%, transparent));
+    border: 1px solid color-mix(in srgb, var(--color-main-bright) 24%, transparent);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(14px) saturate(150%);
+  }
+
+  html.uiape-layout-glass ${HEADER} {
+    border-width: 0;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-main-bright) 24%, transparent), 0 10px 30px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  }
+
+  html.uiape-layout-glass #wrapper [class^="panel-"].no-filter {
+    backdrop-filter: none;
+  }
+
+  html.uiape-layout-glass #wrapper ${STATION} {
+    align-content: center;
+    padding-bottom: 8px;
+  }
+
+  html.uiape-layout-glass #wrapper [class^="panel-"].hover-brighten:hover {
+    background-color: color-mix(in srgb, var(--color-main-bright) 8%, transparent);
+  }
+
+  html.uiape-layout-glass .canvas-container {
+    border-radius: 20px;
+  }
+
+  html.uiape-layout-glass #dashboard-panel-description {
+    border-radius: 0 0 20px 20px;
+  }
+
+  html.uiape-layout-glass #wrapper [class^="panel-"] > h2:not(.show-phone),
+  html.uiape-layout-glass #wrapper .panel-10 h2 {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  html.uiape-layout-glass #data-frequency {
+    font-weight: 600;
+  }
+
+  html.uiape-layout-glass #data-pi,
+  html.uiape-layout-glass #data-signal {
+    font-weight: 300;
+  }
+
+  html.uiape-layout-glass${BTN} .playbutton,
+  html.uiape-layout-glass${BTN} #tune-buttons button,
+  html.uiape-layout-glass${BTN} .filter-controls button,
+  html.uiape-layout-glass${BTN} #wrapper .log-fmlist,
+  html.uiape-layout-glass${BTN} #wrapper .dropdown > input {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 65%);
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--color-main-bright) 28%, transparent);
+  }
+
+  html.uiape-layout-glass .playbutton {
+    border-radius: 20px;
+  }
+
+  html.uiape-layout-glass #tune-buttons input[type="text"] {
+    background-color: color-mix(in srgb, var(--color-main) 45%, transparent);
+  }
+}
+
+/* ==================== RACK ==================== */
+
+${DESKTOP} {
+  html.uiape-layout-rack {
+    --uiape-metal-hi: color-mix(in srgb, var(--color-main) 50%, #5b5f65);
+    --uiape-metal-lo: color-mix(in srgb, var(--color-main) 60%, #383b40);
+    --uiape-brush: repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.035) 0 1px, transparent 1px 2px, rgba(0, 0, 0, 0.08) 2px 3px);
+    --uiape-bezel: color-mix(in srgb, var(--color-main) 25%, #16181b);
+    --uiape-display: color-mix(in srgb, var(--color-main) 18%, #050607);
+    --uiape-screw: radial-gradient(circle, #8c9197 0 2.5px, #4c5055 3.5px 5px, rgba(0, 0, 0, 0.45) 5.5px, transparent 6.5px);
+  }
+
+  /* Screws are background layers, so nothing needs repositioning */
+  html.uiape-layout-rack #wrapper {
+    box-sizing: border-box;
+    padding: 18px 10px 18px;
+    border-radius: 10px;
+    background:
+      /*
+      var(--uiape-screw) left 8px top 8px / 13px 13px no-repeat,
+      var(--uiape-screw) right 8px top 8px / 13px 13px no-repeat,
+      var(--uiape-screw) left 8px bottom 8px / 13px 13px no-repeat,
+      var(--uiape-screw) right 8px bottom 8px / 13px 13px no-repeat,
+      */
+      var(--uiape-brush),
+      linear-gradient(180deg, var(--uiape-metal-hi), var(--uiape-metal-lo));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 14px 34px rgba(0, 0, 0, 0.5);
+  }
+
+  /* Darker than the faceplate: header text and plugin buttons use accents meant for dark backgrounds */
+  html.uiape-layout-rack ${HEADER} {
+    border-radius: 10px;
+    background: var(--uiape-brush), linear-gradient(180deg, color-mix(in srgb, var(--color-main) 30%, #33363b), color-mix(in srgb, var(--color-main) 30%, #222428));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.45), 0 8px 20px rgba(0, 0, 0, 0.4);
+  }
+
+  /* Display colour is an image layer: core and plugins tint panels with inline background-color */
+  html.uiape-layout-rack #wrapper [class^="panel-"]:not(.no-bg),
+  html.uiape-layout-rack .canvas-container {
+    border-radius: 8px;
+    background-color: transparent;
+    background-image: linear-gradient(var(--uiape-display), var(--uiape-display));
+    box-shadow: inset 0 0 0 4px var(--uiape-bezel), inset 0 4px 10px 4px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.14);
+    backdrop-filter: none;
+  }
+
+  html.uiape-layout-rack #wrapper [class^="panel-"].hover-brighten:hover {
+    background-image: linear-gradient(color-mix(in srgb, var(--uiape-display) 90%, var(--color-text)), color-mix(in srgb, var(--uiape-display) 90%, var(--color-text)));
+  }
+
+  html.uiape-layout-rack #wrapper [class^="panel-"]:has(> #volumeSlider) {
+    border-radius: 15px;
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.75), 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  html.uiape-layout-rack #wrapper [class^="panel-"] > h2:not(.show-phone),
+  html.uiape-layout-rack #wrapper .panel-10 h2 {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: color-mix(in srgb, var(--color-text) 70%, var(--color-main-bright));
+  }
+
+  html.uiape-layout-rack :is(#data-frequency, #data-pi, #data-signal, #data-signal-decimal, #data-ps):not(:where(#signalPanel *)) {
+    color: color-mix(in srgb, var(--color-text) 90%, var(--color-main-bright));
+    text-shadow: 0 0 12px color-mix(in srgb, var(--color-main-bright) 22%, transparent);
+  }
+
+  html.uiape-layout-rack :is(#data-frequency, #data-pi, #data-signal, #data-ps):not(:where(#signalPanel *)) {
+    font-weight: 500;
+  }
+
+  html.uiape-layout-rack${BTN} .playbutton,
+  html.uiape-layout-rack${BTN} #tune-buttons button,
+  html.uiape-layout-rack${BTN} .filter-controls button,
+  html.uiape-layout-rack${BTN} #wrapper .log-fmlist,
+  html.uiape-layout-rack${BTN} #wrapper .dropdown > input,
+  html.uiape-layout-rack .dashboard-panel .settings,
+  html.uiape-layout-rack .dashboard-panel .chatbutton {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 55%, rgba(0, 0, 0, 0.14));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 -2px 0 rgba(0, 0, 0, 0.25), 0 2px 0 rgba(0, 0, 0, 0.35), 0 4px 8px rgba(0, 0, 0, 0.3);
+  }
+
+  html.uiape-layout-rack${BTN} .playbutton:active,
+  html.uiape-layout-rack${BTN} #tune-buttons button:active,
+  html.uiape-layout-rack${BTN} .filter-controls button:active,
+  html.uiape-layout-rack${BTN} #wrapper .log-fmlist:active {
+    transform: translateY(1px);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.25), 0 1px 0 rgba(0, 0, 0, 0.35);
+  }
+
+  html.uiape-layout-rack #tune-buttons {
+    border-radius: 15px;
+    box-shadow: 0 0 0 4px var(--uiape-bezel), 0 1px 0 4px rgba(255, 255, 255, 0.12);
+  }
+}
+
+/* ==================== UNIFIED ==================== */
+
+${DESKTOP} {
+  ${U} {
+    --uiape-line: color-mix(in srgb, var(--color-main-bright) 20%, transparent);
+    --uiape-card: color-mix(in srgb, var(--color-main) 82%, transparent);
+  }
+
+  ${U} #wrapper,
+  ${U} ${HEADER} {
+    background: var(--uiape-card);
+    border: 1px solid var(--uiape-line);
+    border-radius: 24px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+  }
+
+  ${U} #wrapper {
+    box-sizing: border-box;
+    padding: 4px 10px 22px;
+  }
+
+  ${U} ${HEADER} {
+    border-width: 0;
+    box-shadow: inset 0 0 0 1px var(--uiape-line), 0 18px 50px rgba(0, 0, 0, 0.45);
+  }
+
+  ${U} #wrapper .uiape-l-row-ps > [class^="panel-"],
+  ${U} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"],
+  ${U} #wrapper .uiape-l-row-values > [class^="panel-"],
+  ${U} #wrapper .uiape-l-row-rt > [class^="panel-"],
+  ${U} #wrapper .uiape-l-af [class^="panel-"] {
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: none;
+    border-radius: 0;
+    /* Core and plugins tint panels with inline backgrounds built from these */
+    --color-1-transparent: transparent;
+    --color-2-transparent: transparent;
+  }
+
+  ${U} #wrapper .uiape-l-left > .flex-container > [class^="panel-"],
+  ${U} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"] {
+    margin-top: 14px;
+  }
+
+  ${U} #wrapper .uiape-l-row-values,
+  ${U} #wrapper .uiape-l-row-controls,
+  ${U} #wrapper .uiape-l-row-rt {
+    margin-top: 14px;
+    border-top: 1px solid var(--uiape-line);
+  }
+
+  ${U} #wrapper #flags-container-desktop,
+  ${U} #wrapper .uiape-l-row-ps > .panel-75 > #ps-container ~ [class^="panel-"],
+  ${U} #wrapper #signalPanel,
+  ${U} #wrapper #freq-container,
+  ${U} #wrapper .uiape-l-signal,
+  ${U} #wrapper .uiape-core-signal,
+  ${U} #wrapper ${STATION},
+  ${U} #wrapper .uiape-l-af {
+    border-left: 1px solid var(--uiape-line);
+  }
+
+  /* Drawn in the middle of the 20px gap between panels, so each panel sits centred between its lines */
+  ${U} #wrapper #flags-container-desktop,
+  ${U} #wrapper #signalPanel,
+  ${U} #wrapper #freq-container,
+  ${U} #wrapper .uiape-l-signal,
+  ${U} #wrapper .uiape-core-signal,
+  ${U} #wrapper ${STATION},
+  ${U} #wrapper .uiape-l-af {
+    border-image: linear-gradient(var(--uiape-line), var(--uiape-line)) 1 / 0 0 0 1px / 0 0 0 10px;
+  }
+
+  /* Reaches the next divider so logo plugins centre between the lines; !important beats core's .m-0 */
+  ${U} #wrapper .uiape-l-row-ps > .panel-75 > #ps-container ~ [class^="panel-"]:last-child {
+    margin-right: -10px !important;
+  }
+
+  ${U} #wrapper .canvas-container {
+    border-bottom: 1px solid var(--uiape-line);
+    border-radius: 0;
+  }
+
+  ${U} #wrapper .uiape-l-af {
+    border-radius: 0;
+  }
+
+  ${U} #wrapper .uiape-l-left [class^="panel-"].hover-brighten:hover {
+    background: color-mix(in srgb, var(--color-main-bright) 7%, transparent);
+    box-shadow: none;
+  }
+
+  ${U} #wrapper [class^="panel-"] > h2:not(.show-phone) {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: var(--color-4);
+  }
+}
+
+/* ==================== RECEIVER ==================== */
+
+${DESKTOP} {
+  ${R} {
+    --uiape-screen: color-mix(in srgb, var(--color-main) 78%, black);
+    --uiape-screen-edge: color-mix(in srgb, var(--color-main) 50%, black);
+    --uiape-screen-text: color-mix(in srgb, var(--color-main-bright) 35%, var(--color-text));
+  }
+
+  ${R} #wrapper,
+  ${R} ${HEADER} {
+    background: color-mix(in srgb, var(--color-1), transparent 15%);
+    border: 0;
+    border-radius: 32px;
+    box-shadow: none;
+  }
+
+  ${R} #wrapper {
+    box-sizing: border-box;
+    padding: 20px 10px;
+  }
+
+  ${R} #wrapper .uiape-l-left {
+    display: flex;
+    flex-direction: column;
+  }
+
+  ${R} #wrapper .uiape-l-left > * {
+    order: 5;
+  }
+
+  ${R} #wrapper .uiape-l-left > .uiape-l-row-values {
+    order: 1;
+  }
+
+  ${R} #wrapper .uiape-l-left > .uiape-l-row-ps {
+    order: 2;
+  }
+
+  ${R} #wrapper .uiape-l-left > .uiape-l-row-rt {
+    order: 3;
+  }
+
+  ${R} #wrapper .uiape-l-left > .uiape-l-row-controls {
+    order: 4;
+  }
+
+  ${R} #wrapper .uiape-l-row-values,
+  ${R} #wrapper .uiape-l-row-ps,
+  ${R} #wrapper .uiape-l-row-rt {
+    margin: 0 10px;
+    padding: 0 4px;
+    background-color: var(--uiape-screen);
+    box-shadow: inset 1px 0 0 var(--uiape-screen-edge), inset -1px 0 0 var(--uiape-screen-edge);
+  }
+
+  ${R} #wrapper .uiape-l-row-values {
+    margin-top: 20px;
+    padding-top: 4px;
+    border-radius: 12px 12px 0 0;
+    box-shadow: inset 1px 0 0 var(--uiape-screen-edge), inset -1px 0 0 var(--uiape-screen-edge), inset 0 1px 0 var(--uiape-screen-edge), inset 0 10px 16px -12px rgba(0, 0, 0, 0.6);
+  }
+
+  ${R} #wrapper .uiape-l-row-rt {
+    padding-bottom: 12px;
+    border-radius: 0 0 12px 12px;
+    box-shadow: inset 1px 0 0 var(--uiape-screen-edge), inset -1px 0 0 var(--uiape-screen-edge), inset 0 -1px 0 var(--uiape-screen-edge);
+  }
+
+  ${R} #wrapper .uiape-l-row-ps > [class^="panel-"],
+  ${R} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"],
+  ${R} #wrapper .uiape-l-row-values > [class^="panel-"],
+  ${R} #wrapper .uiape-l-row-rt > [class^="panel-"] {
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: none;
+    border-radius: 12px;
+    margin-top: 8px;
+    /* Core and plugins tint panels with inline backgrounds built from these */
+    --color-1-transparent: transparent;
+    --color-2-transparent: transparent;
+  }
+
+  ${R} #wrapper .uiape-l-row-values > [class^="panel-"].hover-brighten:hover,
+  ${R} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"].hover-brighten:hover,
+  ${R} #wrapper .uiape-l-row-rt > [class^="panel-"].hover-brighten:hover {
+    background: color-mix(in srgb, var(--color-text) 6%, transparent);
+    box-shadow: none;
+  }
+
+  ${R} #wrapper .uiape-l-row-values .text-big,
+  ${R} #wrapper #data-ps {
+    color: var(--uiape-screen-text);
+  }
+
+  ${R} #wrapper #data-frequency {
+    font-size: clamp(44px, 5.4vw, 72px);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  ${R} #wrapper [class^="panel-"] > h2:not(.show-phone) {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--color-4);
+  }
+
+  ${R} #wrapper .uiape-l-af > [class^="panel-"] {
+    background: var(--uiape-screen);
+    backdrop-filter: none;
+    border-radius: 12px;
+    box-shadow: inset 0 0 0 1px var(--uiape-screen-edge), inset 0 10px 16px -12px rgba(0, 0, 0, 0.6);
+    margin-bottom: 68px;
+  }
+
+  ${R} #wrapper .canvas-container {
+    background: var(--uiape-screen);
+    border-radius: 12px;
+    box-shadow: inset 0 0 0 1px var(--uiape-screen-edge);
+  }
+
+  ${R}${BTN} .playbutton,
+  ${R}${BTN} #wrapper .uiape-l-row-controls #tune-buttons button,
+  ${R}${BTN} #wrapper .uiape-l-row-controls .filter-controls button,
+  ${R}${BTN} #wrapper .uiape-l-row-controls .log-fmlist,
+  ${R}${BTN} #wrapper .uiape-l-row-controls #data-ant > input,
+  ${R}${BTN} #wrapper .uiape-l-row-controls #data-bw > input,
+  ${R}${BTN} #wrapper .uiape-l-row-controls #data-agc > input {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 0 color-mix(in srgb, var(--color-main-bright) 45%, black);
+  }
+
+  ${RF} #wrapper {
+    background: none;
+  }
+
+  ${RF} ${HEADER} {
+    background: var(--uiape-screen);
+    box-shadow: inset 0 0 0 1px var(--uiape-screen-edge);
+    border-radius: 12px;
+  }
+}
+
+/* ==================== NOW PLAYING ==================== */
+
+${DESKTOP} {
+  ${N} .wrapper-outer.main-content {
+    background-image: radial-gradient(55% 45% at 50% 28%, color-mix(in srgb, var(--color-main-bright) 24%, transparent), transparent 75%);
+  }
+
+  ${N} #wrapper {
+    display: flex;
+    flex-direction: column;
+  }
+
+  ${N} #wrapper > .canvas-container {
+    order: 10;
+    margin-top: 16px;
+    background: color-mix(in srgb, var(--color-1), transparent 40%);
+  }
+
+  ${N} #wrapper .uiape-l-main {
+    flex-direction: column;
+  }
+
+  ${N} #wrapper .uiape-l-left {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  ${N} #wrapper .uiape-l-left > * {
+    order: 5;
+  }
+
+  ${N} #wrapper .uiape-l-left > .uiape-l-row-ps {
+    order: 1;
+  }
+
+  ${N} #wrapper .uiape-l-left > .uiape-l-row-rt {
+    order: 2;
+  }
+
+  ${N} #wrapper .uiape-l-left > .uiape-l-row-values {
+    order: 3;
+  }
+
+  ${N} #wrapper .uiape-l-left > .uiape-l-row-controls {
+    order: 4;
+  }
+
+  ${N} #wrapper .uiape-l-left > .flex-container > [class^="panel-"] {
+    margin-top: 12px;
+  }
+
+  ${N} #wrapper .uiape-l-row-ps > [class^="panel-"],
+  ${N} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"],
+  ${N} #wrapper .uiape-l-row-rt > [class^="panel-"],
+  ${N} #wrapper .uiape-l-af [class^="panel-"] {
+    background: transparent;
+    backdrop-filter: none;
+    box-shadow: none;
+    border-radius: 24px;
+  }
+
+  ${N} #wrapper .uiape-l-row-ps > .panel-75 > [class^="panel-"].hover-brighten:hover,
+  ${N} #wrapper .uiape-l-row-rt > [class^="panel-"].hover-brighten:hover {
+    background: color-mix(in srgb, var(--color-main-bright) 7%, transparent);
+    box-shadow: none;
+  }
+
+  ${N} #wrapper .uiape-l-row-ps {
+    justify-content: center;
+    align-items: center;
+  }
+
+  ${N} #wrapper .uiape-l-row-ps > .panel-75 {
+    width: auto;
+    flex: 0 1 auto;
+    justify-content: center;
+    align-items: center;
+  }
+
+  ${N} #wrapper #ps-container {
+    width: auto;
+    height: 108px !important;
+    padding: 0 28px;
+  }
+
+  ${N} #wrapper #data-ps {
+    font-size: clamp(52px, 6.4vw, 80px);
+    line-height: 1;
+    margin: 0;
+  }
+
+  ${N} #wrapper .uiape-l-play {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  ${N} #wrapper .uiape-l-play .playbutton {
+    width: 76px;
+    height: 76px;
+    border-radius: 50%;
+  }
+
+  ${N}${BTN} #wrapper .uiape-l-play .playbutton {
+    box-shadow: 0 10px 30px color-mix(in srgb, var(--color-main-bright) 35%, transparent);
+  }
+
+  ${N} #wrapper #flags-container-desktop {
+    width: 30%;
+  }
+
+  ${N} #wrapper .uiape-l-row-rt {
+    align-items: center;
+  }
+
+  ${N} #wrapper ${STATION} {
+    order: -1;
+  }
+
+  ${N} #wrapper #data-rt0,
+  ${N} #wrapper #data-rt1 {
+    font-size: 16px;
+  }
+
+  ${N} #wrapper [class^="panel-"] > h2:not(.show-phone) {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--color-4);
+  }
+
+  ${N} #wrapper .uiape-l-row-values {
+    justify-content: center;
+  }
+
+  ${N} #wrapper .uiape-l-row-values > [class^="panel-"] {
+    width: 25%;
+    border-radius: 20px;
+    background: color-mix(in srgb, var(--color-1), transparent 35%);
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  ${N} #wrapper .uiape-l-row-values .text-big {
+    font-size: 38px;
+  }
+
+  ${N} #wrapper .uiape-l-row-values .highest-signal-container {
+    margin-bottom: -14px !important;
+  }
+
+  ${N} #wrapper .uiape-l-row-controls {
+    margin: 16px 10px 0;
+    padding: 12px 0;
+    border-radius: 36px;
+    background: color-mix(in srgb, var(--color-1), transparent 15%);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  }
+
+  ${N} #wrapper .uiape-l-row-controls > [class^="panel-"] {
+    margin-top: 0;
+  }
+
+  ${N} #freq-down,
+  ${N} .filter-controls .data-eq {
+    border-radius: 24px 0 0 24px !important;
+  }
+
+  ${N} #freq-up,
+  ${N} .filter-controls .data-ims {
+    border-radius: 0 24px 24px 0 !important;
+  }
+
+  ${N} #wrapper .uiape-l-row-controls .dropdown,
+  ${N} #wrapper .uiape-l-row-controls .dropdown > input,
+  ${N} #wrapper .uiape-l-row-controls .panel-100-real,
+  ${N} #wrapper .uiape-l-row-controls input[type="range"],
+  ${N} #wrapper .uiape-l-row-controls .log-fmlist {
+    border-radius: 24px;
+  }
+
+  ${N} #wrapper .uiape-l-row-controls .dropdown.opened > input {
+    border-radius: 0 0 24px 24px;
+  }
+
+  ${N} #wrapper .uiape-l-af {
+    width: auto;
+  }
+
+  ${N} #wrapper .uiape-l-af > [class^="panel-"] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    margin-top: 12px;
+  }
+
+  ${N} #wrapper .uiape-l-af h2 {
+    margin: 0;
+    font-size: 11px;
+    letter-spacing: 0.24em;
+  }
+
+  ${N} #wrapper #af-list ul {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+
+  ${N} #wrapper #af-list li {
+    padding: 3px 12px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--color-main-bright) 14%, transparent);
+  }
+}
+
+/* ==================== ALL LAYOUTS ==================== */
+
+${DESKTOP} {
+  ${ANY} #wrapper #rt-container {
+    display: flex;
+    flex-direction: column;
+  }
+
+  ${ANY} #wrapper #data-rt0 {
+    margin-top: auto;
+  }
+
+  ${ANY} #wrapper #data-rt1 {
+    margin-bottom: auto;
+  }
+
+  /* Smaller than core's labels, so they sit higher, lowered to clear text plugins place at the panel's top edge */
+  ${ANY} #wrapper [class^="panel-"] > h2:not(.show-phone) {
+    position: relative;
+    top: 2px;
+  }
+}
+
+/* ==================== PLUGIN COMPATIBILITY ==================== */
+
+${DESKTOP} {
+  ${ANY} #wrapper ${MMP} {
+    align-self: stretch;
+    height: auto !important;
+    min-height: 235px !important;
+  }
+
+  ${U} #wrapper ${MMP} {
+    margin-top: -105px !important;
+  }
+
+  /* Divider redrawn to stop at Metrics Monitor's translucent panel */
+  ${U} #wrapper ${MM} > .uiape-l-row-values {
+    border-top-color: transparent;
+  }
+
+  ${U} #wrapper ${MM} > .uiape-l-row-ps > .panel-75 {
+    position: relative;
+  }
+
+  ${U} #wrapper ${MM} > .uiape-l-row-ps > .panel-75::after {
+    content: "";
+    position: absolute;
+    top: calc(100% + 14px);
+    left: -10px;
+    right: -10px;
+    border-top: 1px solid var(--uiape-line);
+  }
+
+  ${R} #wrapper ${MMP} {
+    margin-top: 8px !important;
+    margin-bottom: -98px;
+  }
+
+  ${N} #wrapper ${MM} #flags-container-desktop {
+    display: none;
+  }
+
+  ${N} #wrapper .uiape-l-row-values:has(> #signalPanel) {
+    align-items: center;
+  }
+
+  ${N} #wrapper ${MMP} {
+    align-self: auto;
+    flex: none;
+    width: 335px;
+    height: 235px !important;
+    margin-top: 12px !important;
+  }
+
+  /* Metrics Monitor makes the row taller than these panels' content; labels stay at the top, numbers are centred below them */
+  /* Grid, not auto margins: retro-font sets inline margins on the digits */
+  ${ANY} #wrapper ${MMROW} > [class^="panel-"]:not(#signalPanel):not(#freq-container) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr auto auto 1fr;
+  }
+
+  ${ANY} #wrapper ${MMROW} > [class^="panel-"]:not(#signalPanel):not(#freq-container) > .highest-signal-container {
+    grid-row: 3;
+  }
+
+  ${ANY} #wrapper ${MMROW} > [class^="panel-"]:not(#signalPanel):not(#freq-container) > .text-big {
+    grid-row: 4;
+  }
+
+  ${ANY} #wrapper ${MMROW} > #freq-container {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr auto 1fr;
+  }
+
+  ${ANY} #wrapper ${MMROW} > #freq-container > #data-frequency {
+    grid-row: 3;
+  }
+
+  ${ANY} #wrapper ${MMROW} > #freq-container > ${DXNOTE} {
+    grid-area: 3 / 1 / 4 / 2;
+  }
+
+  /* LatestDXLogs note stays out of the flow; positioned against the number's line box (grid area 2), centred in the gap above the digits */
+  ${ANY} #wrapper #freq-container:has(> ${DXNOTE}) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+
+  ${ANY} #wrapper #freq-container > ${DXNOTE} {
+    grid-area: 2 / 1 / 3 / 2;
+    top: calc(12% - 1.5px) !important;
+    bottom: auto !important;
+    transform: translate(-50%, -50%) !important;
+    box-sizing: border-box;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+`;
+}
+
+// Unified, Receiver and Now Playing need these; on unexpected markup nothing is tagged and they don't apply
+function uiapeTagPageStructure() {
+  const byId = id => document.getElementById(id);
+  const isPanel = el => el && /^panel-/.test(el.className);
+  const freq = byId("freq-container");
+  const rt = byId("rt-container");
+  const rows = {
+    "row-ps": byId("ps-container")?.parentElement?.parentElement,
+    "row-values": freq?.parentElement,
+    "row-controls": byId("tune-buttons")?.parentElement,
+    "row-rt": rt?.parentElement
+  };
+  const left = rows["row-values"]?.parentElement;
+  if (!left || Object.values(rows).some(row => !row || row.parentElement !== left)) return;
+
+  const tag = (el, name) => { if (el) el.classList.add("uiape-l-" + name); };
+  tag(left.parentElement, "main");
+  tag(left, "left");
+  Object.entries(rows).forEach(([name, row]) => tag(row, name));
+  tag(rows["row-ps"].querySelector(".playbutton")?.closest(".panel-10"), "play");
+  tag(isPanel(freq.nextElementSibling) ? freq.nextElementSibling : null, "signal");
+  tag(byId("af-list")?.closest(".panel-10"), "af");
+}
+
+function uiapeSetPageLayout(name) {
+  const root = document.documentElement;
+  const changed = name !== uiapePageLayoutCurrent;
+  Object.keys(UIAPE_PAGE_LAYOUTS).forEach(key => root.classList.remove("uiape-layout-" + key));
+  uiapePageLayoutCurrent = name;
+
+  if (name !== "default") {
+    if (!uiapePageLayoutStyled) {
+      uiapePageLayoutStyled = true;
+      uiapeTagPageStructure();
+      const style = document.createElement("style");
+      style.id = "uiape-page-layout-style";
+      style.textContent = uiapeBuildPageLayoutCss();
+      uiapeStyleAnchor.after(style);
+    }
+    root.classList.add("uiape-layout-" + name);
+    if (UIAPE_PAGE_LAYOUT_BASE[name]) root.classList.add("uiape-layout-" + UIAPE_PAGE_LAYOUT_BASE[name]);
+  }
+
+  // Spectrum Graph sizes its canvas only on page load and resize, and this runs after page load
+  if (changed) window.dispatchEvent(new Event("resize"));
+}
+
+function uiapeRemoveLayoutSelector() {
+  document.getElementById("uiape-layout-selector-panel")?.remove();
+  if (uiapePageLayoutModalCloser) {
+    document.getElementById("myModal")?.removeEventListener("click", uiapePageLayoutModalCloser, true);
+    uiapePageLayoutModalCloser = null;
+  }
+}
+
+// Same markup as the Theme dropdown. The webserver's dropdown.js loads late and may or may not also bind it,
+// so all clicks and keys are handled in the capture phase and stopped there.
+function uiapeCreateLayoutSelector() {
+  const themePanel = document.getElementById("theme-selector")?.closest(".panel-full");
+  if (!themePanel || document.getElementById("uiape-layout-selector-panel")) return;
+
+  const panel = document.createElement("div");
+  panel.id = "uiape-layout-selector-panel";
+  panel.className = "panel-full flex-center no-bg m-0";
+  panel.innerHTML = `
+    <div class="form-group">
+      <label for="uiape-layout-selector-input">Layout</label>
+      <div class="dropdown" id="uiape-layout-selector" style="margin-right: 0;">
+        <input type="text" placeholder="Default" id="uiape-layout-selector-input" readonly tabindex="0">
+        <ul class="options" tabindex="0">
+          ${Object.entries(UIAPE_PAGE_LAYOUTS).map(([value, label]) => `<li class="option" tabindex="0" data-value="${value}">${label}</li>`).join("")}
+        </ul>
+      </div>
+    </div>`;
+  themePanel.after(panel);
+
+  const dropdown = panel.querySelector(".dropdown");
+  const input = panel.querySelector("input");
+  const list = panel.querySelector(".options");
+  let index = -1;
+  const toggle = () => {
+    if (!dropdown.classList.contains("opened")) {
+      themePanel.closest(".modal-panel-content")?.querySelectorAll(".dropdown.opened").forEach(other => other.classList.remove("opened"));
+    }
+    dropdown.classList.toggle("opened");
+    index = -1;
+  };
+  const select = option => {
+    const value = option.dataset.value;
+    if (!uiapeIsPageLayout(value)) return;
+    try { localStorage.setItem(UIAPE_LAYOUT_KEY, value); } catch (error) {}
+    uiapeSetPageLayout(value);
+    input.value = UIAPE_PAGE_LAYOUTS[value];
+    dropdown.classList.remove("opened");
+    index = -1;
+  };
+  input.value = UIAPE_PAGE_LAYOUTS[uiapePageLayoutCurrent];
+
+  dropdown.addEventListener("click", event => {
+    event.stopPropagation();
+    const option = event.target.closest(".option");
+    if (option) {
+      select(option);
+    } else if (event.target === input) {
+      toggle();
+    }
+  }, true);
+
+  dropdown.addEventListener("keydown", event => {
+    if (event.target === input) {
+      if (event.key !== "Enter") return;
+      event.stopPropagation();
+      toggle();
+      return;
+    }
+    if (!dropdown.classList.contains("opened")) return;
+    const options = list.querySelectorAll(".option");
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      index = (index + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+      options[index].focus();
+    } else if (event.key === "Enter" && index >= 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      select(options[index]);
+    } else if (event.key === "Escape") {
+      dropdown.classList.remove("opened");
+      index = -1;
+    }
+  }, true);
+
+  uiapePageLayoutModalCloser = event => {
+    if (!dropdown.contains(event.target)) dropdown.classList.remove("opened");
+  };
+  document.getElementById("myModal")?.addEventListener("click", uiapePageLayoutModalCloser, true);
+}
+
+// previewDefault shows the Default layout setting while it's being changed, even if this visitor picked their own
+function uiapeApplyPageLayout(previewDefault) {
+  const cfg = getUiapPanelConfig();
+  const fallback = uiapeIsPageLayout(cfg.DEFAULT_LAYOUT) ? cfg.DEFAULT_LAYOUT : "default";
+  let saved = null;
+  try { saved = localStorage.getItem(UIAPE_LAYOUT_KEY); } catch (error) {}
+  uiapeSetPageLayout(cfg.LAYOUT_SELECTOR && !previewDefault && uiapeIsPageLayout(saved) ? saved : fallback);
+
+  if (!cfg.LAYOUT_SELECTOR) {
+    uiapeRemoveLayoutSelector();
+    return;
+  }
+  const input = document.getElementById("uiape-layout-selector-input");
+  if (input) {
+    input.value = UIAPE_PAGE_LAYOUTS[uiapePageLayoutCurrent];
+  } else {
+    uiapeCreateLayoutSelector();
+  }
+}
+
+uiapePageLayoutApplyFn = uiapeApplyPageLayout;
+
+if (LAYOUT_SELECTOR || DEFAULT_LAYOUT !== "default") uiapeOnDomReady(() => uiapeApplyPageLayout());
+
+// #################### WEBSERVER SIGNAL PANEL (METRICS MONITOR) #################### //
+
+// Puts the copy taken at the top of this file back in front of Metrics Monitor's panel, which CSS hides
+function uiapeSyncCoreSignal() {
+  if (!uiapeCoreSignal) return;
+  const { panel, copy } = uiapeCoreSignal;
+  if (!getUiapPanelConfig().WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN || panel.id !== "signalPanel") {
+    copy.remove();
+  } else if (copy.nextElementSibling !== panel) {
+    panel.before(copy);
+    // Plugins that restyle on resize (retro-font) reach the copy this way
+    window.dispatchEvent(new Event("resize"));
+  }
+}
+
+uiapeSyncCoreSignalFn = uiapeSyncCoreSignal;
+
+if (uiapeCoreSignal) {
+  new MutationObserver(uiapeSyncCoreSignal).observe(uiapeCoreSignal.panel, { attributes: true, attributeFilter: ["id"] });
+  uiapeSyncCoreSignal();
+}
 
 // #################### DEFAULT SIGNAL UNIT #################### //
 
@@ -8452,6 +9814,37 @@ function handleTextSocketMessage(message) {
     }
   }
 
+  // --- RDS level bars ---
+  // Metrics Monitor has no icon rows, so the bars follow its own RDS icon, re-added if its header is rebuilt
+  if (liveRdsCfg.METRICS_MONITOR_PLUGIN_IS_INSTALLED) {
+    const mmBars = document.getElementById('uiape-rds-level');
+    const mmRdsIcon = document.querySelector('#signal-icons > #rdsIcon');
+    if (!liveRdsCfg.RDS_LEVEL_BARS_METRICS_MONITOR_PLUGIN) {
+      mmBars?.remove();
+    } else if (mmRdsIcon && mmBars?.parentNode !== mmRdsIcon.parentNode) {
+      mmRdsIcon.after(mmBars || uiapeCreateRdsLevelBars());
+    }
+  }
+  const rdsLevelBars = document.getElementById('uiape-rds-level');
+  if (rdsLevelBars && message.rds !== undefined) {
+    // Set by the server part, missing means no RDS or a server without it
+    const level = Number.isInteger(message.uiapeRdsLevel) ? Math.min(4, Math.max(0, message.uiapeRdsLevel)) : 0;
+    const litColor = resolveIconColor(RDS_INDICATOR_ICON_COLOR, "") || "#FFFFFF";
+    const unlitColor = resolveIconColor(RDS_INDICATOR_ICON_COLOR_OFF, "") || "#696969";
+    const glow = LED_GLOW_EFFECT_ICONS && level > 0;
+    const key = [level, litColor, unlitColor, glow, RDS_INDICATOR_ICON_GLOW_INTENSITY, off_opacity].join('|');
+    if (rdsLevelBars._uiapeKey !== key) {
+      rdsLevelBars._uiapeKey = key;
+      Array.from(rdsLevelBars.children).forEach((bar, index) => {
+        const lit = index < level;
+        bar.style.backgroundColor = lit ? litColor : 'transparent';
+        bar.style.borderColor = lit ? litColor : unlitColor;
+      });
+      rdsLevelBars.style.opacity = level > 0 ? '0.9' : off_opacity;
+      rdsLevelBars.style.filter = glow ? createGlowEffect(litColor, RDS_INDICATOR_ICON_GLOW_INTENSITY) : 'none';
+    }
+  }
+
   // --- TP ---
   const tpIcon = document.getElementById('tpIcon');
   if (tpIcon) {
@@ -8549,6 +9942,25 @@ function handleTextSocketMessage(message) {
 //  Panel (Icons + MPX-Canvas)
 // --------------------------------------------------------------
 //
+
+function uiapeCreateRdsLevelBars() {
+  const bars = document.createElement('span');
+  bars.id = 'uiape-rds-level';
+  bars.style.display = 'inline-flex';
+  bars.style.alignItems = 'flex-end';
+  bars.style.gap = '2px';
+  // Same proportions as the firmware's 8/14/20/26 px bars
+  [31, 54, 77, 100].forEach(height => {
+    const bar = document.createElement('span');
+    bar.style.width = '3px';
+    bar.style.height = height + '%';
+    bar.style.boxSizing = 'border-box';
+    bar.style.borderRadius = '1px';
+    bar.style.border = '1px solid #696969';
+    bars.appendChild(bar);
+  });
+  return bars;
+}
 
 // Helper function to create individual icon elements
 function createIconElement(iconType, preset) {
@@ -8713,6 +10125,8 @@ function createIconElement(iconType, preset) {
       img.src = uiapeGetRdsIconWebp(false);
       return img;
     }
+    case 'RDSLEVEL':
+      return uiapeCreateRdsLevelBars();
     default:
       console.warn(`${pluginName} Unknown icon type: ${iconType}`);
       return null;
@@ -8859,6 +10273,7 @@ function uiapeApplyRdsIconAutoFit(iconsBar) {
     let needed = 0;
     let mmPanel = null;
     let mmContentLeft = 0;
+    let mmOverhangLeft = 0;
 
     if (rows.length) {
       available = iconsBar.clientWidth;
@@ -8884,6 +10299,12 @@ function uiapeApplyRdsIconAutoFit(iconsBar) {
         - mmContentLeft
         - (parseFloat(panelStyle.paddingRight) || 0);
       needed = iconsBar.offsetWidth;
+      // Icons can hang past the bar, like Metrics Monitor's TA icon and its negative margin when it ends the row
+      const visibleIcons = Array.from(iconsBar.children).filter(child => child.offsetWidth);
+      if (visibleIcons.length) {
+        mmOverhangLeft = Math.max(0, -parseFloat(getComputedStyle(visibleIcons[0]).marginLeft) || 0);
+        needed += mmOverhangLeft + Math.max(0, -parseFloat(getComputedStyle(visibleIcons[visibleIcons.length - 1]).marginRight) || 0);
+      }
     }
 
     if (!available || !needed) return;
@@ -8905,7 +10326,7 @@ function uiapeApplyRdsIconAutoFit(iconsBar) {
       // A fixed pivot drifts one way when the width changes and the other when the scale does.
       // Placing the scaled row explicitly keeps it put in both cases.
       iconsBar.style.transformOrigin = 'left center';
-      const target = mmContentLeft + ((available - (needed * scale)) / 2) + UIAPE_AUTO_FIT_OFFSET_PX_MM;
+      const target = mmContentLeft + ((available - (needed * scale)) / 2) + (mmOverhangLeft * scale) + UIAPE_AUTO_FIT_OFFSET_PX_MM;
       offsetRounded = Number((target - iconsBar.offsetLeft).toFixed(2));
     }
 
