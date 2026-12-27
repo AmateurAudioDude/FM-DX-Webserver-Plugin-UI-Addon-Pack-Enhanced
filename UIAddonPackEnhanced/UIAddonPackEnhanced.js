@@ -9,8 +9,8 @@
 (async () => {
 
 // User configuration
-const SIGNAL_OFFSET = 5.00;
-const ABBREVIATE_PTY = true;
+const SIGNAL_OFFSET = 0.00;
+const ABBREVIATE_PTY = false;
 
 // Default for whether the config panel search box also matches setting descriptions, not just
 // titles. The checkbox beside the search box overrides it per user.
@@ -26,7 +26,7 @@ function uiapeSearchIncludesDescriptions() {
   }
 }
 
-const pluginVersion = '1.4.0';
+const pluginVersion = '1.3.2';
 const pluginName = "UI Add-on Pack Enhanced";
 const pluginHomepageUrl = "https://github.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced";
 const pluginUpdateUrl = "https://raw.githubusercontent.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced/refs/heads/main/UIAddonPackEnhanced/UIAddonPackEnhanced.js";
