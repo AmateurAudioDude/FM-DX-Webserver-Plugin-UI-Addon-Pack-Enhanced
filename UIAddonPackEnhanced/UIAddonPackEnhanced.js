@@ -26,7 +26,7 @@ function uiapeSearchIncludesDescriptions() {
   }
 }
 
-const pluginVersion = '1.3.2';
+const pluginVersion = '1.4.0';
 const pluginName = "UI Add-on Pack Enhanced";
 const pluginHomepageUrl = "https://github.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced";
 const pluginUpdateUrl = "https://raw.githubusercontent.com/AmateurAudioDude/FM-DX-Webserver-Plugin-UI-Addon-Pack-Enhanced/refs/heads/main/UIAddonPackEnhanced/UIAddonPackEnhanced.js";
@@ -713,6 +713,16 @@ function uiapeNormalizeConfig(config) {
   merged.PLUGIN_BUTTON_DEFAULT_MAP = uiapeNormalizePluginMap(input.PLUGIN_BUTTON_DEFAULT_MAP, UIAPE_DEFAULT_CONFIG.PLUGIN_BUTTON_DEFAULT_MAP);
   merged.PLUGIN_BUTTON_CUSTOM_LABELS = uiapeNormalizePluginMap(input.PLUGIN_BUTTON_CUSTOM_LABELS, UIAPE_DEFAULT_CONFIG.PLUGIN_BUTTON_CUSTOM_LABELS);
   merged.PLUGIN_BUTTON_CUSTOM_MAP = uiapeNormalizePluginMap(input.PLUGIN_BUTTON_CUSTOM_MAP, UIAPE_DEFAULT_CONFIG.PLUGIN_BUTTON_CUSTOM_MAP);
+
+  // Custom Links sat below 91 in older versions, configs saved then still claim those numbers
+  ["PLUGIN_BUTTON_DEFAULT_LABELS", "PLUGIN_BUTTON_DEFAULT_MAP", "PLUGIN_BUTTON_CUSTOM_LABELS", "PLUGIN_BUTTON_CUSTOM_MAP"].forEach(key => {
+    const map = merged[key];
+    Object.keys(map).forEach(num => {
+      if (Number(num) >= 91 || !/^(Custom Links \(\d\)|custom-links-btn-\d)$/.test(String(map[num]))) return;
+      if (UIAPE_DEFAULT_CONFIG[key][num] !== undefined) map[num] = UIAPE_DEFAULT_CONFIG[key][num];
+      else delete map[num];
+    });
+  });
 
   const reconciledAdminOnly = uiapeReconcileAdminOnlyKeys(input.ADMIN_ONLY_KEYS, input.ADMIN_ONLY_KEYS_SEEN);
   merged.ADMIN_ONLY_KEYS = reconciledAdminOnly.keys;
