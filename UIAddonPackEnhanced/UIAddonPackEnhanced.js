@@ -142,6 +142,9 @@ const UIAPE_PLUGIN_BUTTON_DEFAULT_LABELS = {
   29: "DX-Watchdog",
   30: "Analog Scale",
   31: "WebStats",
+  32: "MPX",
+  33: "FT8",
+  34: "Blanker",
   // Reserved
   91: "Custom Links (1)",
   92: "Custom Links (2)",
@@ -181,6 +184,9 @@ const UIAPE_PLUGIN_BUTTON_DEFAULT_MAP = {
   29: "btn-DX-Watchdog-link",
   30: "et-analog-scale-btn",
   31: "webstats-btn",
+  32: "mpx-graph-button",
+  33: "ft8-button",
+  34: "blanker-button",
   // Reserved
   91: "custom-links-btn-0",
   92: "custom-links-btn-1",
@@ -2930,6 +2936,9 @@ const WEBSERVER_SIGNAL_PANEL_METRICS_MONITOR_PLUGIN = UIAPE_CONFIG.WEBSERVER_SIG
 //   29:       DX-Watchdog
 //   30:       Analog Scale
 //   31:       WebStats
+//   32:       MPX
+//   33:       FT8
+//   34:       Blanker
 //
 //   91:       Custom Links (1)
 //   92:       Custom Links (2)
@@ -4071,6 +4080,7 @@ function createUiapConfigLauncher() {
           [25, "Validator", "URDSValidator"], [26, "FM Scale", "analog-scale-btn"], [27, "My Logs", "btn-mylogs-link"],
           [28, "Video", "social-record-btn"], [29, "DX-Watchdog", "btn-DX-Watchdog-link"],
           [30, "Analog Scale", "et-analog-scale-btn"], [31, "WebStats", "webstats-btn"],
+          [32, "MPX", "mpx-graph-button"], [33, "FT8", "ft8-button"], [34, "Blanker", "blanker-button"],
           [91, "Custom Links (1)", "custom-links-btn-0"], [92, "Custom Links (2)", "custom-links-btn-1"], [93, "Custom Links (3)", "custom-links-btn-2"], [94, "Custom Plugin (94)", ""]
         ];
 
